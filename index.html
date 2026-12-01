@@ -69,11 +69,37 @@
     set: d => r.set(clean(d)), update: d => r.update(clean(d)), delete: () => r.delete() });
   const db = {
     collection: col => { const ref = fs.collection(col); return {
-      onSnapshot: (cb, err) => (col === "imoveis" && !staff ? ref.where("publicar", "==", true) : ref).onSnapshot(cb, err),
+      onSnapshot: (cb, err) => {
+        // Corretor: o banco só entrega os imóveis do site e os que ele cadastrou (duas consultas juntas)
+        if (col === "imoveis" && staff && sess.perfil === "Corretor") {
+          const parts = [null, null];
+          const on = i => s => { parts[i] = s.docs; if (parts[0] && parts[1]) { const m = new Map(); [...parts[0], ...parts[1]].forEach(d => m.set(d.id, d)); cb({docs: [...m.values()]}); } };
+          const a = ref.where("publicar", "==", true).onSnapshot(on(0), err), b = ref.where("criadoPor", "==", sess.id).onSnapshot(on(1), err);
+          return () => { a(); b(); };
+        }
+        return (col === "imoveis" && !staff ? ref.where("publicar", "==", true) : ref).onSnapshot(cb, err);
+      },
       doc: id => wrapDoc(id ? ref.doc(id) : ref.doc()),
       add: async d => wrapDoc(await ref.add(clean(d))),
     }; },
     doc: p => wrapDoc(fs.doc(p)),
+    // Numeração dos imóveis (contadores/imoveis): soma 1 numa transação, para dois cadastros nunca receberem o mesmo código
+    async nextNum(min){
+      const r = fs.doc("contadores/imoveis"), cor = !!sess && sess.perfil === "Corretor";
+      try {
+        return await fs.runTransaction(async t => { const d = await t.get(r);
+          if (cor && !d.exists) throw {code: "permission-denied"};
+          const n = (cor ? d.data().n : Math.max(d.exists ? d.data().n || 0 : 0, min)) + 1; t.set(r, {n}); return n; });
+      } catch (e) {
+        if (e && e.code === "permission-denied") { if (!cor) return min + 1; throw {message: "A numeração dos imóveis ainda não foi preparada. Peça ao administrador para entrar no sistema uma vez e tente de novo."}; }
+        throw {message: errMsg(e)};
+      }
+    },
+    async syncNum(max){
+      if (this._sync === max) return; this._sync = max;
+      const r = fs.doc("contadores/imoveis");
+      try { await fs.runTransaction(async t => { const d = await t.get(r); if (!d.exists || (d.data().n || 0) < max) t.set(r, {n: max}); }); } catch (e) { /* regra ainda não publicada */ }
+    },
   };
   // Fotos dos imóveis: guardadas no próprio Firestore (coleção "fotos", base64), porque o Storage exige o plano Blaze.
   // Cada foto vira um documento de no máximo ~450 KB (limite do Firestore: 1 MB por documento).
@@ -168,6 +194,13 @@
       if (!u.includes("@")) { const m = await fs.doc("logins/" + norm(u)).get().catch(() => null); if (!m || !m.exists) throw {message: "Digite o seu e-mail no campo de usuário para receber o link."}; email = m.data().email; }
       try { await auth.sendPasswordResetEmail(email.toLowerCase()); } catch (e) { throw {message: errMsg(e)}; }
       return email;
+    },
+    // Troca a senha de quem está logado (só a própria). Vale para todos os perfis; não grava nada no Firestore.
+    async changePassword(atual, nova){
+      const u = auth.currentUser; if (!u) throw {message: "Sua sessão terminou. Entre de novo para trocar a senha."};
+      try { await u.reauthenticateWithCredential(firebase.auth.EmailAuthProvider.credential(u.email, atual)); }
+      catch (e) { const x = /invalid-credential|wrong-password/.test(e.code || ""); throw {message: x ? "A senha atual está incorreta." : errMsg(e), field: "senhaAtual"}; }
+      try { await u.updatePassword(nova); } catch (e) { throw {message: errMsg(e), field: "senha"}; }
     },
     async createUser(o){
       const email = String(o.email || "").trim().toLowerCase(); const login = norm(o.usuario);
@@ -824,7 +857,7 @@ nav.bnav{display:none}
 <script>
 (() => {
 const $ = (s, r = document) => r.querySelector(s);
-const M2_VERSAO = "1.30 · 20/11/2026";
+const M2_VERSAO = "1.35 · 01/12/2026";
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const BRL = new Intl.NumberFormat("pt-BR", {style:"currency", currency:"BRL", maximumFractionDigits:0});
 const money = v => (v === "" || v == null || isNaN(+v)) ? "—" : BRL.format(+v);
@@ -1042,6 +1075,7 @@ const SCHEMAS = {
     {k:"videos", l:"Vídeos", t:"videos"},
     {k:"publicar", l:"Mostrar na vitrine", t:"bool", c:3, def:true, admin:1},
     {k:"destaque", l:"Destaque", t:"bool", c:3},
+    {k:"criadoPor", l:"Cadastrado por (o corretor só altera os dele)", t:"ref", ref:"usuarios", c:6, soPub:1},
   ]},
   proprietarios: { one:"proprietário", fields:[
     {k:"nome", l:"Nome", req:1},
@@ -1315,8 +1349,8 @@ function vPainel(){
   <div class="lbl" style="margin-bottom:8px">Consultar imóveis disponíveis</div>
   <div class="consulta">${Object.entries(CATS).map(([k,c]) => { const L = D.imoveis.filter(i => i.status==="Disponível" && c.test(i)); const vs = L.map(i=>n0(i[c.pk])).filter(v=>v>0);
     return `<button class="cq" data-cat="${k}"><span class="k">${c.l}</span><span class="sub">${c.s}</span><span class="cnt">${L.length}</span><span class="rng">${vs.length ? (Math.min(...vs)===Math.max(...vs) ? money(vs[0]) : money(Math.min(...vs)) + " a " + money(Math.max(...vs))) + (k==="aluguel"?"/mês":"") : "Nenhum disponível"}</span><span class="go">Consultar →</span></button>`; }).join("")}</div>
-  ${(() => { const ag = isAdmin() ? D.imoveis.filter(i => i.aguardando && !i.publicar) : []; return ag.length ? `<div class="note"><span><b>${ag.length} anúncio${ag.length>1?"s":""} aguardando sua autorização</b> para aparecer no site.</span><span style="display:flex;gap:6px;flex-wrap:wrap">${ag.slice(0,5).map(i => `<button class="btn sm" data-open="imoveis" data-id="${i.id}">${esc(i.codigo || i.titulo)}</button>`).join("")}</span></div>` : ""; })()}
-  ${S.data.imoveis.some(i=>i.exemplo) && S.canWrite ? `<div class="note"><span>Há registros de exemplo no banco.</span><button class="btn sm" data-act="unseed">Apagar exemplos</button></div>` : ""}
+  ${(() => { const ag = podePublicar() ? D.imoveis.filter(i => i.aguardando && !i.publicar) : []; return ag.length ? `<div class="note"><span><b>${ag.length} anúncio${ag.length>1?"s":""} aguardando sua autorização</b> para aparecer no site.</span><span style="display:flex;gap:6px;flex-wrap:wrap">${ag.slice(0,5).map(i => `<button class="btn sm" data-open="imoveis" data-id="${i.id}">${esc(i.codigo || i.titulo)}</button>`).join("")}</span></div>` : ""; })()}
+  ${S.data.imoveis.some(i=>i.exemplo) && S.canWrite && podePublicar() ? `<div class="note"><span>Há registros de exemplo no banco.</span><button class="btn sm" data-act="unseed">Apagar exemplos</button></div>` : ""}
   <div class="kpis">
     <div class="kpi"><div class="lbl">À venda</div><div class="v">${dv}</div><div class="s">imóveis disponíveis</div></div>
     <div class="kpi"><div class="lbl">Para alugar</div><div class="v">${dl}</div><div class="s">imóveis disponíveis</div></div>
@@ -1878,7 +1912,7 @@ Object.assign(SCHEMAS, {
     {k:"nome", l:"Nome", req:1, c:3, up:1},
     {k:"usuario", l:"Usuário (login)", req:1, c:3},
     {k:"senha", l:"Senha", t:"password", c:3},
-    {k:"perfil", l:"Perfil", t:"select", o:["Administrador","Corretor","Atendimento","Financeiro"], c:3, def:"Corretor"},
+    {k:"perfil", l:"Perfil", t:"select", o:["Administrador","Coordenador","Corretor","Atendimento","Financeiro"], c:3, def:"Corretor"},
     {k:"telefone", l:"Telefone", c:3},
     {k:"email", l:"E-mail", t:"email", c:3, req: !!window.M2_AUTH},
     {k:"ativo", l:"Acesso ativo", t:"bool", def:true},
@@ -1886,8 +1920,15 @@ Object.assign(SCHEMAS, {
 });
 async function sha(s){ const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("m2:" + s)); return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, "0")).join(""); }
 try { S.sess = window.M2_AUTH ? null : JSON.parse(sessionStorage.getItem("m2sess") || "null"); } catch (e) { S.sess = null; }
-const setSess = s => { S.sess = s; try { s ? sessionStorage.setItem("m2sess", JSON.stringify(s)) : sessionStorage.removeItem("m2sess"); } catch (e) {} };
+const setSess = s => { S.sess = s; filtraImoveis(); try { s ? sessionStorage.setItem("m2sess", JSON.stringify(s)) : sessionStorage.removeItem("m2sess"); } catch (e) {} };
 const isAdmin = () => S.sess && S.sess.perfil === "Administrador";
+/* quem coloca, tira e exclui anúncio do site (as regras do Firestore têm a mesma lista: podePublicar) */
+const podePublicar = () => S.sess && ["Administrador","Coordenador"].includes(S.sess.perfil);
+/* Corretor: só altera os imóveis que ele cadastrou (criadoPor) e não vê os de outros que ainda não estão no site. As regras do Firestore garantem o mesmo. */
+const ehCorretor = () => !!S.sess && S.sess.perfil === "Corretor";
+const meuImovel = im => !!(im && S.sess && S.sess.id && im.criadoPor === S.sess.id);
+const podeEditarImovel = im => !ehCorretor() || meuImovel(im);
+function filtraImoveis(){ const all = S.imAll || []; S.data.imoveis = ehCorretor() ? all.filter(i => i.publicar || meuImovel(i)) : all; }
 
 const PNAV = [
   {g:"Atendimento", items:[["painel","Início"],["mensagens","Mensagens"],["interessados","Leads"],["fichas","Fichas"]]},
@@ -1899,13 +1940,14 @@ const PICON = {
   mensagens:'<path d="M3 5h18v12H8l-5 4z"/>', fichas:'<path d="M6 2h9l5 5v15H6zM14 3v5h5M9 12h8v2H9zm0 4h8v2H9z"/>',
   captacao:'<path d="M12 3l9 7h-3v10h-5v-6h-2v6H6V10H3zM16 3h3v4"/>', manutencao:'<path d="M22.7 19l-9.1-9.1c.9-2.3.4-5-1.5-6.9-2-2-5-2.4-7.4-1.3L9 6 6 9 1.6 4.7C.4 7.1.9 10.1 2.9 12.1c1.9 1.9 4.6 2.4 6.9 1.5l9.1 9.1c.4.4 1 .4 1.4 0l2.3-2.3c.5-.4.5-1.1.1-1.4z"/>', cadastro:'<path d="M12 2l8 3v6c0 5-3.4 9.4-8 11-4.6-1.6-8-6-8-11V5zm0 6a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zm-4 9c.6-2 2.2-3 4-3s3.4 1 4 3z"/>',
   edicoes:'<path d="M4 4h10v2H4zM4 8h10v2H4zM4 12h6v2H4zM20.7 9.3l-1-1a1 1 0 0 0-1.4 0L11 15.6V18h2.4l7.3-7.3a1 1 0 0 0 0-1.4zM4 20h16v2H4z"/>',
+  senha:'<path d="M14 2a7 7 0 0 0-6.7 9L2 16.3V22h6v-3h3v-3l1.6-1.6A7 7 0 1 0 14 2zm2.5 3.5a2 2 0 1 1 0 4 2 2 0 0 1 0-4z"/>',
   site:'<path d="M3 4h18l-1 5H4zM4 10h16v10H4zM9 14h6v6H9z"/>', sair:'<path d="M10 3h9v18h-9v-2h7V5h-7zM8 7l1.4 1.4L6.8 11H15v2H6.8l2.6 2.6L8 17l-5-5z"/>',
 };
 function badgeFor(id){
   const D = S.data;
   const n = id === "mensagens" ? D.mensagens.filter(m => !m.lida).length : id === "interessados" ? D.leads.filter(l => (l.etapa||"Novo") === "Novo").length
     : id === "captacao" ? D.captacoes.filter(c => (c.status||"Novo contato") === "Novo contato").length : id === "fichas" ? D.fichas.filter(f => !["Aprovada","Reprovada"].includes(f.status)).length
-    : id === "imoveis" && isAdmin() ? D.imoveis.filter(i => i.aguardando && !i.publicar).length : 0;
+    : id === "imoveis" && podePublicar() ? D.imoveis.filter(i => i.aguardando && !i.publicar).length : 0;
   const tip = {mensagens:`${n} mensage${n>1?"ns":"m"} não lida${n>1?"s":""}`, interessados:`${n} lead${n>1?"s":""} novo${n>1?"s":""}, ainda sem contato`, captacao:`${n} captaç${n>1?"ões":"ão"} em novo contato`, fichas:`${n} ficha${n>1?"s":""} aguardando análise ou documentos`, imoveis:`${n} anúncio${n>1?"s":""} aguardando sua autorização`}[id];
   return n ? `<span class="pbadge" title="${tip}" aria-label="${tip}">${n}</span>` : "";
 }
@@ -1913,7 +1955,7 @@ function portalLayout(v, content){
   const titles = Object.fromEntries(PNAV.flatMap(g => g.items));
   const nav = PNAV.map(g => (g.g === "Administração" && !isAdmin()) ? "" : `<div class="pgrp"><span>${g.g}</span>${g.items.map(([id,l]) => `<a href="#${id}" ${id===v?'aria-current="page"':""}><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${PICON[id]||""}</svg>${l}${badgeFor(id)}</a>`).join("")}</div>`).join("");
   return `<div class="portal"><aside class="pside" id="pside"><a class="plogo" href="#painel">${logoImgs("")}</a><nav class="pnav" aria-label="Portal">${nav}
-      <div class="pgrp"><a href="#vitrine"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${PICON.site}</svg>Ver site</a><button type="button" data-act="logout"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${PICON.sair}</svg>Sair</button></div></nav><div class="pver" title="Versão do sistema">Versão ${M2_VERSAO}</div></aside>
+      <div class="pgrp"><a href="#vitrine"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${PICON.site}</svg>Ver site</a>${S.sess.id ? `<button type="button" data-act="senha"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${PICON.senha}</svg>Minha senha</button>` : ""}<button type="button" data-act="logout"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${PICON.sair}</svg>Sair</button></div></nav><div class="pver" title="Versão do sistema">Versão ${M2_VERSAO}</div></aside>
     <div class="pmain"><div class="ptop"><button type="button" class="pburger" data-act="pmenu" aria-label="Abrir menu"><svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M3 6h18v2H3zM3 11h18v2H3zM3 16h18v2H3z"/></svg></button>
       <span class="ptitle"><span class="pkicker">Área administrativa</span>${esc(titles[v] || "Área administrativa")}</span><a class="btn sm psite" href="#vitrine" title="Ver o site como os clientes veem">🌐 Ver site</a><span class="puser"><b>${esc(S.sess.nome)}</b><small>${esc(S.sess.perfil)}</small></span></div>
       ${S.sess.padrao ? `<div class="pwarn">Você entrou com o acesso padrão. ${isAdmin() ? `<a href="#cadastro">Cadastre os usuários da equipe</a> para trocar a senha.` : ""}</div>` : ""}
@@ -1973,22 +2015,22 @@ function vCaptacao(){
     return `<div class="col"><h3><span>${st}</span><span class="num">${L.length}</span></h3>${L.map(c => `<div class="lead"><button class="linkbtn" data-open="captacoes" data-id="${c.id}"><b>${esc(c.propNome||"Sem nome")}</b></button>
       <small>${esc([c.finalidade, c.tipo, c.bairro].filter(Boolean).join(" · "))}</small>${c.valorPretendido ? `<small>Pretende ${money(c.valorPretendido)}</small>` : ""}${c.propTelefone ? `<small class="mono">${esc(c.propTelefone)}</small>` : ""}${(c.anexos||[]).length ? `<small>📎 ${c.anexos.length} anexo${c.anexos.length>1?"s":""}</small>` : ""}
       ${S.canWrite ? `<select aria-label="Situação de ${esc(c.propNome||"")}" data-cst="${c.id}">${CAPT_ST.map(x => `<option ${x===st?"selected":""}>${x}</option>`).join("")}</select>
-      ${c.imovelId && byId("imoveis", c.imovelId) ? `<button class="btn sm" data-open="imoveis" data-id="${c.imovelId}">Ver ${esc(byId("imoveis", c.imovelId).codigo)}</button>` : st !== "Desistiu" ? `<button class="btn sm" data-cconv="${c.id}">Transformar em imóvel</button>` : ""}` : ""}</div>`).join("") || `<small style="color:var(--muted)">—</small>`}</div>`; }).join("")}</div>`}`;
+      ${c.imovelId && byId("imoveis", c.imovelId) ? `<button class="btn sm" data-open="imoveis" data-id="${c.imovelId}">Ver ${esc(byId("imoveis", c.imovelId).codigo)}</button>` : c.imovelId && ehCorretor() ? `<small style="color:var(--muted)">Imóvel já cadastrado por outra pessoa</small>` : st !== "Desistiu" ? `<button class="btn sm" data-cconv="${c.id}">Transformar em imóvel</button>` : ""}` : ""}</div>`).join("") || `<small style="color:var(--muted)">—</small>`}</div>`; }).join("")}</div>`}`;
 }
 async function convertCapt(id){
   const c = byId("captacoes", id); if (!c) return;
   try {
     const now = new Date().toISOString();
+    const codigo = await nextCode();
     const prop = await S.db.collection("proprietarios").add({nome:c.propNome||"Proprietário", documento:c.propCpf||"", telefone:c.propTelefone||"", email:c.propEmail||"", obs:["Cadastrado a partir da captação", c.propRg && "RG " + c.propRg, c.propEstadoCivil, c.propProfissao, c.propEndereco && "End.: " + c.propEndereco + (c.propCidade ? " - " + c.propCidade : "")].filter(Boolean).join(" · "), criadoEm:now});
     const fin = c.finalidade === "Alugar" ? "Locação" : c.finalidade === "Vender ou alugar" ? "Venda e Locação" : "Venda";
     const v = n0(c.valorAvaliado) || n0(c.valorPretendido) || null;
-    const codigo = nextCode();
     const im = await S.db.collection("imoveis").add({codigo, titulo:`${c.tipo||"Imóvel"}${c.bairro ? " no " + c.bairro : ""}`, finalidade:fin, tipo:c.tipo||"Casa", status:"Disponível",
       proprietarioId:prop.id, endereco:c.endereco||"", bairro:c.bairro||"", cidade:(c.cidade||"Parnaíba").split("/")[0], matricula:c.matricula||"", area:c.area||c.areaTerreno||null, quartos:c.quartos||null, suites:c.suites||null, banheiros:c.banheiros||null, vagas:c.vagas||null, condominio:c.condIptu||null,
-      valorVenda: fin.includes("Venda") ? v : null, valorAluguel: fin === "Locação" ? v : null, descricao:c.diferenciais||"", fotos:[], publicar:false, destaque:false, criadoEm:now});
+      valorVenda: fin.includes("Venda") ? v : null, valorAluguel: fin === "Locação" ? v : null, descricao:c.diferenciais||"", fotos:[], publicar:false, destaque:false, criadoPor:S.sess?.id || "", criadoEm:now});
     await S.db.collection("captacoes").doc(id).update({status:"Captado", imovelId:im.id});
     toast(`Imóvel ${codigo} criado fora do site. Complete fotos e descrição.`);
-  } catch (e) { toast("Não foi possível criar o imóvel"); }
+  } catch (e) { toast("Não foi possível criar o imóvel. " + ((e && e.message) || "")); }
 }
 
 /* Fichas */
@@ -2013,7 +2055,7 @@ function vCadastro(){
   `<div class="tbl"><table><thead><tr><th>Nome</th><th>Usuário</th><th>Perfil</th><th>Contato</th><th>Acesso</th></tr></thead><tbody>
   ${U.map(u => `<tr data-open="usuarios" data-id="${u.id}"><td><b>${esc(u.nome)}</b></td><td class="mono">${esc(u.usuario)}</td><td>${esc(u.perfil||"Corretor")}</td><td>${esc(u.telefone||"—")}<small>${esc(u.email||"")}</small></td><td><span class="pill ${u.ativo===false?"bad":"ok"}">${u.ativo===false?"Bloqueado":"Ativo"}</span></td></tr>`).join("")}
   </tbody></table></div>`}
-  <p class="note" style="margin-top:16px">${window.M2_AUTH ? "O login e as senhas ficam no sistema de autenticação do Google (Firebase). Para trocar a senha, cada pessoa usa “Esqueci minha senha” na tela de login." : "As senhas ficam guardadas de forma embaralhada (hash). Nesta versão de demonstração o login protege as telas, mas não substitui a segurança de um servidor próprio."}</p>`;
+  <p class="note" style="margin-top:16px">${window.M2_AUTH ? "O login e as senhas ficam no sistema de autenticação do Google (Firebase). Para trocar a senha, cada pessoa usa “Minha senha” no menu ou “Esqueci minha senha” na tela de login." : "As senhas ficam guardadas de forma embaralhada (hash). Nesta versão de demonstração o login protege as telas, mas não substitui a segurança de um servidor próprio."}</p>`;
 }
 
 /* ---------- Edições: textos do site (config/textos) ---------- */
@@ -2675,7 +2717,7 @@ function showDetail(col, id, pub){
       ["Condomínio", money(im.condominio)], ["IPTU (ano)", money(im.iptu)],
       ...(internal ? [["Situação", stPill(im.status)], ["Proprietário", own ? `<button class="linkbtn" data-open="proprietarios" data-id="${own.id}">${esc(own.nome)}</button>` : "—"], ["Matrícula / IPTU", `<span class="mono">${esc(im.matricula||"—")}</span>`], ["Vitrine", im.publicar ? "Publicado" : im.aguardando ? `<span class="pill warn">Aguardando autorização</span>` : "Oculto"]] : []),
     ])}
-    ${internal && im.aguardando && !im.publicar ? (isAdmin() && S.canWrite ? `<div class="note" style="margin:16px 0 0"><span>Um corretor pediu para anunciar este imóvel no site.</span><span style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" data-autoriz="nao" data-id="${im.id}">Recusar</button><button class="btn pri sm" data-autoriz="sim" data-id="${im.id}">✓ Autorizar anúncio</button></span></div>` : `<div class="note" style="margin:16px 0 0"><span>Anúncio aguardando autorização do administrador.</span></div>`) : ""}
+    ${internal && im.aguardando && !im.publicar ? (podePublicar() && S.canWrite ? `<div class="note" style="margin:16px 0 0"><span>A equipe pediu para anunciar este imóvel no site.</span><span style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" data-autoriz="nao" data-id="${im.id}">Recusar</button><button class="btn pri sm" data-autoriz="sim" data-id="${im.id}">✓ Autorizar anúncio</button></span></div>` : `<div class="note" style="margin:16px 0 0"><span>Anúncio aguardando autorização do administrador ou do coordenador.</span></div>`) : ""}
     ${mapBlock(im, internal)}
     ${im.descricao ? `<div class="subh">Descrição</div><p class="desc">${esc(im.descricao)}</p>` : ""}
     ${!internal ? `<div class="note" style="margin:20px 0 0"><span>Gostou? Fale com a ${esc(S.cfg.nome||"M2")} e informe o código <b class="mono">${esc(im.codigo)}</b>.</span>${S.cfg.whatsapp?`<b class="mono">${esc(S.cfg.whatsapp)}</b>`:""}</div>` : `
@@ -2683,7 +2725,7 @@ function showDetail(col, id, pub){
       <div class="subh">Interessados (${lds.length})</div>${lds.length ? `<ul class="list">${lds.map(l=>`<li><div class="t"><button class="linkbtn" data-open="leads" data-id="${l.id}">${esc(l.nome)}</button><small>${esc(l.telefone||"")} · ${esc(l.origem||"")}</small></div>${etPill(l.etapa)}</li>`).join("")}</ul>` : `<div class="empty" style="padding:6px 0;text-align:left">Ninguém vinculado ainda.</div>`}
       <div class="subh">Visitas (${vis.length})</div>${vis.length ? `<ul class="list">${vis.map(visitLi).join("")}</ul>` : `<div class="empty" style="padding:6px 0;text-align:left">Nenhuma visita.</div>`}`}
   </div>
-  ${internal && S.canWrite ? `<div class="mf"><div class="r" style="margin-left:0"><button class="btn sm" data-newfor="visitas" data-im="${im.id}">+ Visita</button><button class="btn sm" data-newfor="leads" data-im="${im.id}">+ Interessado</button>${(im.finalidade||"").includes("Locação")?`<button class="btn sm" data-newfor="contratos" data-im="${im.id}">+ Contrato</button>`:""}</div><div class="r"><button class="btn pri" data-edit="imoveis" data-id="${im.id}">Editar imóvel</button></div></div>` : ""}`);
+  ${internal && S.canWrite ? `<div class="mf"><div class="r" style="margin-left:0"><button class="btn sm" data-newfor="visitas" data-im="${im.id}">+ Visita</button><button class="btn sm" data-newfor="leads" data-im="${im.id}">+ Interessado</button>${(im.finalidade||"").includes("Locação")?`<button class="btn sm" data-newfor="contratos" data-im="${im.id}">+ Contrato</button>`:""}</div><div class="r">${podeEditarImovel(im) ? `<button class="btn pri" data-edit="imoveis" data-id="${im.id}">Editar imóvel</button>` : `<small style="color:var(--muted)">Cadastrado por ${esc(byId("usuarios", im.criadoPor)?.nome || "outra pessoa")}. Você só pode alterar os imóveis que você cadastrou.</small>`}</div></div>` : ""}`);
 }
 
 /* ---------- Forms ---------- */
@@ -2696,7 +2738,7 @@ function fieldHtml(f, d){
   switch (f.t) {
     case "select": return `<div class="${cls}">${lab}<select id="${id}" name="${f.k}" ${req}>${f.req&&!v?`<option value="">Escolha…</option>`:""}${f.o.map(o=>`<option ${o===v?"selected":""} value="${esc(o)}">${esc(o)||"—"}</option>`).join("")}</select></div>`;
     case "ref": { const opts = [...S.data[f.ref]].sort((a,b)=>refLabel(f.ref,a).localeCompare(refLabel(f.ref,b)));
-      const sel = `<select id="${id}" name="${f.k}" ${req}><option value="">${f.req?"Escolha…":"— nenhum —"}</option>${opts.map(o=>`<option value="${o.id}" ${o.id===v?"selected":""}>${esc(refLabel(f.ref,o))}</option>`).join("")}</select>`;
+      const sel = `<select id="${id}" name="${f.k}" ${req}><option value="">${f.req?"Escolha…":"— nenhum —"}</option>${v && f.ref === "imoveis" && ehCorretor() && !opts.some(o => o.id === v) ? `<option value="${esc(v)}" selected>Imóvel de outra pessoa, fora do site</option>` : ""}${opts.map(o=>`<option value="${o.id}" ${o.id===v?"selected":""}>${esc(refLabel(f.ref,o))}</option>`).join("")}</select>`;
       if (!f.quick) return `<div class="${cls}">${lab}${sel}</div>`;
       const one = SCHEMAS[f.ref].one;
       return `<div class="${cls}">${lab}<div class="refadd">${sel}<button type="button" class="btn" data-qadd="${f.k}" title="Cadastrar um ${one} novo sem sair desta tela">+ Novo</button></div>
@@ -2716,8 +2758,8 @@ function fieldHtml(f, d){
       if (own) return `<div class="f"><p class="note" style="margin:0">Este é o seu cadastro. Para trocar a sua senha, digite a senha atual e a nova. Deixe em branco para manter.</p></div>` + pwIn(id + "a", f.k + "Atual", "Senha atual", "Sua senha de hoje", "current-password") + pwIn(id, f.k, "Nova senha", "Mínimo de 6 caracteres") + pwIn(id + "2", f.k + "2", "Confirmar nova senha", "Digite a nova senha de novo");
       return pwIn(id, f.k, f.l + (d.senhaHash ? "" : " *"), d.senhaHash ? "Deixe em branco para manter" : "Mínimo de 6 caracteres") + pwIn(id + "2", f.k + "2", "Confirmar senha" + (d.senhaHash ? "" : " *"), "Digite a senha de novo"); }
     case "bool":
-      if (f.admin && !isAdmin()) { const pede = d.id ? !!d.aguardando : true;
-        return `<div class="${cls}"><label class="chk"><input type="checkbox" id="${id}" name="${f.k}" ${d.publicar ? "checked disabled" : pede ? "checked" : ""}> ${d.publicar ? "Anúncio autorizado e no site" : "Pedir autorização para anunciar no site"}</label><small style="color:var(--muted)">${d.publicar ? "Só o administrador pode tirar o anúncio do site." : "Só o administrador coloca o anúncio no site. Ele verá o pedido em Imóveis."}</small></div>`; }
+      if (f.admin && !podePublicar()) { const pede = d.id ? !!d.aguardando : true;
+        return `<div class="${cls}"><label class="chk"><input type="checkbox" id="${id}" name="${f.k}" ${d.publicar ? "checked disabled" : pede ? "checked" : ""}> ${d.publicar ? "Anúncio autorizado e no site" : "Pedir autorização para anunciar no site"}</label><small style="color:var(--muted)">${d.publicar ? "Só o administrador ou o coordenador pode tirar o anúncio do site." : "Só o administrador ou o coordenador coloca o anúncio no site. Eles verão o pedido em Imóveis."}</small></div>`; }
       return `<div class="${cls}"><label class="chk"><input type="checkbox" id="${id}" name="${f.k}" ${v?"checked":""}> ${f.l}</label></div>`;
     case "num": return `<div class="${cls}">${lab}<input type="number" step="any" min="0" inputmode="decimal" id="${id}" name="${f.k}" value="${esc(v)}" ${req}></div>`;
     case "date": return `<div class="${cls}">${lab}<input type="date" id="${id}" name="${f.k}" value="${esc(v)}" ${req}></div>`;
@@ -2739,9 +2781,11 @@ function openForm(col, d, preset){
   let anexos = [...(d.anexos||[])];
   let videos = [...(d.videos||[])]; let vUp = 0; let vMsg = "";
   if (!S.canWrite) return;
+  if (col === "imoveis" && !isNew && !podeEditarImovel(d)) return toast("Você só pode alterar os imóveis que você cadastrou.");
+  if (col === "imoveis" && isNew && d.criadoPor == null) d.criadoPor = S.sess?.id || "";
   openModal(`<form id="frm" novalidate><div class="mh"><div><span class="lbl">${isNew ? "Novo cadastro" : esc(d.codigo || "Editar")}</span><h2>${isNew ? (/^(visita|mensagem|captação|ficha)$/.test(sc.one) ? "Nova " : "Novo ") + sc.one : esc(d.titulo || d.nome || d.inquilino || "Editar " + sc.one)}</h2></div><button type="button" class="x" aria-label="Fechar" data-act="close">×</button></div>
-    <div class="mb">${sc.scan ? `<p class="scaninfo tip" id="scanInfo">Recebeu a ficha preenchida (papel, PDF ou foto do WhatsApp)? Clique em <b>📄 Ler ficha preenchida</b>, lá embaixo: o sistema preenche os campos e você só confere e cadastra.</p>` : ""}<div class="form">${sc.fields.map(f=>fieldHtml(f,d)).join("")}</div><p id="ferr" style="color:var(--bad);margin:12px 0 0" hidden></p></div>
-    <div class="mf">${!isNew ? `<button type="button" class="btn danger" id="del">Excluir</button>` : ""}${sc.scan ? `<button type="button" class="btn scanbtn" id="scanBtn" title="Envie a ficha preenchida (PDF, JPG ou PNG) e o sistema preenche os campos para você conferir">📄 Ler ficha preenchida</button><input type="file" id="scanIn" accept="application/pdf,image/png,image/jpeg,.pdf,.png,.jpg,.jpeg" hidden>` : ""}<div class="r"><button type="button" class="btn" data-act="close">Cancelar</button><button type="submit" class="btn pri" id="save">${isNew ? "Cadastrar" : "Salvar"}</button></div></div></form>`,
+    <div class="mb">${sc.scan ? `<p class="scaninfo tip" id="scanInfo">Recebeu a ficha preenchida (papel, PDF ou foto do WhatsApp)? Clique em <b>📄 Ler ficha preenchida</b>, lá embaixo: o sistema preenche os campos e você só confere e cadastra.</p>` : ""}<div class="form">${sc.fields.filter(f => !f.soPub || podePublicar()).map(f=>fieldHtml(f,d)).join("")}</div><p id="ferr" style="color:var(--bad);margin:12px 0 0" hidden></p></div>
+    <div class="mf">${!isNew && col === "imoveis" && !podePublicar() ? `<small style="color:var(--muted)">Só o administrador ou o coordenador pode excluir.</small>` : !isNew ? `<button type="button" class="btn danger" id="del">Excluir</button>` : ""}${sc.scan ? `<button type="button" class="btn scanbtn" id="scanBtn" title="Envie a ficha preenchida (PDF, JPG ou PNG) e o sistema preenche os campos para você conferir">📄 Ler ficha preenchida</button><input type="file" id="scanIn" accept="application/pdf,image/png,image/jpeg,.pdf,.png,.jpg,.jpeg" hidden>` : ""}<div class="r"><button type="button" class="btn" data-act="close">Cancelar</button><button type="submit" class="btn pri" id="save">${isNew ? "Cadastrar" : "Salvar"}</button></div></div></form>`,
   ov => {
     const drawPhotos = () => { const box = $("#photos", ov); if (!box) return;
       box.innerHTML = fotos.map((f,i)=>`<div class="th"><img src="${photoUrl(f)}" alt="Foto ${i+1}"><button type="button" data-rmph="${i}" aria-label="Remover foto ${i+1}">×</button></div>`).join("") + (uploading ? `<div class="add">${esc(upMsg || `Enviando ${uploading}…`)}</div>` : "") + `<button type="button" class="add" id="addPh">+ Adicionar fotos</button>`; };
@@ -2835,6 +2879,7 @@ Regras: nomes de pessoas em MAIÚSCULAS; CPF, RG e telefones como estão escrito
       const qc = e.target.closest("[data-qcancel]"); if (qc) $("#qa_" + qc.dataset.qcancel, ov).hidden = true;
       const qs = e.target.closest("[data-qsave]"); if (qs) quickSave(qs.dataset.qsave, qs);
       if (e.target.id === "del") {
+        if (col === "imoveis" && !podePublicar()) return showErr({message:"Só o administrador ou o coordenador pode excluir um imóvel."});
         if (!delArm) { delArm = true; e.target.textContent = "Confirmar exclusão"; return; }
         S.db.collection(col).doc(d.id).delete().then(()=>{ closeModal(); toast("Excluído"); }).catch(err => showErr(err));
       }
@@ -2929,7 +2974,7 @@ Regras: nomes de pessoas em MAIÚSCULAS; CPF, RG e telefones como estão escrito
         if (f.req && (v === "" || v == null)) return showErr({message:`Preencha o campo “${f.l}”.`}, el);
         out[f.k] = v; }
       if (col === "imoveis") {
-        if (isAdmin()) { if (out.publicar) out.aguardando = false; else if (!isNew) out.aguardando = !!d.aguardando; else out.aguardando = false; }
+        if (podePublicar()) { if (out.publicar) out.aguardando = false; else if (!isNew) out.aguardando = !!d.aguardando; else out.aguardando = false; }
         else { out.aguardando = d.publicar ? false : !!out.publicar; out.publicar = !!d.publicar; }
       }
       if (col === "usuarios") { out.usuario = norm(out.usuario).replace(/\s+/g, ""); if (S.data.usuarios.some(u => u.usuario === out.usuario && u.id !== d.id)) return showErr({message:"Já existe alguém com esse usuário. Escolha outro."}, ov.querySelector('[name="usuario"]')); }
@@ -2941,12 +2986,12 @@ Regras: nomes de pessoas em MAIÚSCULAS; CPF, RG e telefones como estão escrito
         }
         if (isNew) {
           out.criadoEm = new Date().toISOString();
-          if (col === "imoveis") out.codigo = nextCode();
+          if (col === "imoveis") { out.codigo = await nextCode(); if (!out.criadoPor) out.criadoPor = S.sess?.id || ""; }
           await S.db.collection(col).add(out);
         } else {
           await S.db.collection(col).doc(d.id).update(out);
         }
-        if (col === "contratos" && out.status === "Ativo") { const im = byId("imoveis", out.imovelId); if (im && im.status !== "Alugado") await S.db.collection("imoveis").doc(im.id).update({status:"Alugado"}); }
+        if (col === "contratos" && out.status === "Ativo") { const im = byId("imoveis", out.imovelId); if (im && im.status !== "Alugado" && !podeEditarImovel(im)) { closeModal(); toast("Contrato salvo. Peça ao administrador ou ao coordenador para marcar o imóvel como Alugado."); return; } if (im && im.status !== "Alugado") await S.db.collection("imoveis").doc(im.id).update({status:"Alugado"}); }
         closeModal(); toast(isNew ? "Cadastrado" : "Alterações salvas");
       } catch (err) { btn.disabled = false; btn.textContent = isNew ? "Cadastrar" : "Salvar"; showErr(err, err && err.field ? ov.querySelector(`[name="${err.field}"]`) : null); }
     });
@@ -2966,7 +3011,41 @@ async function openAnexo(a){
     ov2.addEventListener("click", ev => { if (ev.target === ov2 || ev.target.closest(".x")) { ov2.remove(); URL.revokeObjectURL(url); } });
   } catch (e) { toast("Não foi possível abrir o arquivo."); }
 }
-function nextCode(){ const mx = S.data.imoveis.reduce((m,i)=>Math.max(m, parseInt((i.codigo||"").replace(/\D/g,""))||0), 0); return "M2-" + String(mx+1).padStart(4,"0"); }
+/* O corretor não enxerga todos os imóveis, então a numeração M2-0000 vem de um contador no banco (db.nextNum), para não repetir código */
+function maxCode(){ return (S.imAll || S.data.imoveis).reduce((m,i)=>Math.max(m, parseInt((i.codigo||"").replace(/^M2-/i,"").replace(/\D/g,""))||0), 0); }
+async function nextCode(){ const mx = maxCode(); const n = S.db.nextNum ? await S.db.nextNum(mx) : mx + 1; return "M2-" + String(n).padStart(4,"0"); }
+
+/* ---------- Minha senha (todos os perfis): cada pessoa troca só a própria ---------- */
+function openSenha(){
+  if (!S.sess || !S.sess.id) return toast("Entre com o seu usuário para trocar a senha.");
+  const eye = `<button type="button" class="pweye" data-pw aria-label="Mostrar senha" title="Mostrar senha"><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M12 5c5 0 9 4.5 10 7-1 2.5-5 7-10 7S3 14.5 2 12c1-2.5 5-7 10-7zm0 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm0 2a2 2 0 1 1 0 4 2 2 0 0 1 0-4z"/></svg></button>`;
+  const f = (id, l, ph, ac) => `<div class="f"><label for="${id}">${l}</label><span class="pw"><input type="password" id="${id}" autocomplete="${ac}" placeholder="${ph}">${eye}</span></div>`;
+  openModal(`<form id="senhaf" novalidate><div class="mh"><h2>Minha senha</h2><button type="button" class="x" aria-label="Fechar" data-act="close">×</button></div>
+  <div class="mb"><p class="note" style="margin:0 0 14px">Aqui você troca só a sua senha, ${esc(S.sess.nome)}.${window.M2_AUTH ? " Se esqueceu a senha atual, saia e use “Esqueci minha senha” na tela de login." : ""}</p><input type="text" autocomplete="username" value="${esc(S.sess.email || "")}" hidden><div class="form">
+    ${f("sn_a", "Senha atual", "Sua senha de hoje", "current-password")}${f("sn_1", "Nova senha", "Mínimo de 6 caracteres", "new-password")}${f("sn_2", "Confirmar nova senha", "Digite a nova senha de novo", "new-password")}
+  </div><p class="smsg bad" id="sn_err" role="alert" hidden></p></div><div class="mf"><div class="r"><button type="button" class="btn" data-act="close">Cancelar</button><button class="btn pri" id="sn_ok">Trocar senha</button></div></div></form>`, ov => {
+    $("#senhaf", ov).addEventListener("submit", async e => { e.preventDefault();
+      const A = $("#sn_a", ov), N = $("#sn_1", ov), C = $("#sn_2", ov), er = $("#sn_err", ov), b = $("#sn_ok", ov);
+      const bad = (m, el) => { er.textContent = m; er.hidden = false; if (el) el.focus(); };
+      er.hidden = true;
+      if (!A.value) return bad("Digite a sua senha atual.", A);
+      if (N.value.length < 6) return bad("A nova senha precisa ter pelo menos 6 caracteres.", N);
+      if (N.value !== C.value) return bad("As senhas não conferem. Digite a mesma senha nos dois campos.", C);
+      if (N.value === A.value) return bad("A nova senha precisa ser diferente da atual.", N);
+      b.disabled = true; b.textContent = "Trocando…";
+      try {
+        if (window.M2_AUTH) await window.M2_AUTH.changePassword(A.value, N.value);
+        else {
+          const u = byId("usuarios", S.sess.id);
+          if (!u || u.senhaHash !== await sha(A.value)) throw {message:"A senha atual está incorreta.", field:"senhaAtual"};
+          await S.db.collection("usuarios").doc(u.id).update({senhaHash: await sha(N.value)});
+        }
+        closeModal(); toast("Senha trocada. Use a nova no próximo acesso.");
+      } catch (x) { b.disabled = false; b.textContent = "Trocar senha"; bad(x.message || "Não foi possível trocar a senha.", x.field === "senhaAtual" ? A : N); }
+    });
+    $("#sn_a", ov).focus();
+  });
+}
 
 function openCfg(){
   const c = S.cfg;
@@ -3008,6 +3087,7 @@ async function seed(){
   toast("Exemplos carregados");
 }
 async function unseed(){
+  if (!podePublicar()) return toast("Só o administrador ou o coordenador pode apagar os exemplos.");
   for (const col of Object.keys(S.data)) for (const d of S.data[col].filter(x=>x.exemplo)) { try { await S.db.collection(col).doc(d.id).delete(); } catch {} }
   toast("Exemplos apagados");
 }
@@ -3019,12 +3099,12 @@ document.addEventListener("click", e => {
   if (t.dataset.clearcat) { S.f.cat = ""; S.f.lot = ""; return render(); }
   if (t.dataset.new) return openForm(t.dataset.new);
   if (t.dataset.newfor) { const col = t.dataset.newfor; closeModal(); return openForm(col, null, {imovelId:t.dataset.im}); }
-  if (t.dataset.autoriz) { if (!isAdmin()) return toast("Só o administrador pode autorizar anúncios.");
+  if (t.dataset.autoriz) { if (!podePublicar()) return toast("Só o administrador ou o coordenador pode autorizar anúncios.");
     const ok = t.dataset.autoriz === "sim"; t.disabled = true;
     return S.db.collection("imoveis").doc(t.dataset.id).update(ok ? {publicar:true, aguardando:false, autorizadoPor:S.sess?.nome || "", autorizadoEm:new Date().toISOString()} : {aguardando:false})
       .then(() => { closeModal(); toast(ok ? "Anúncio autorizado: já está no site" : "Pedido recusado: o imóvel continua fora do site"); })
       .catch(() => { t.disabled = false; toast("Não foi possível alterar o anúncio"); }); }
-  if (t.dataset.edit) { const d = byId(t.dataset.edit, t.dataset.id); closeModal(); return openForm(t.dataset.edit, d); }
+  if (t.dataset.edit) { const d = byId(t.dataset.edit, t.dataset.id); if (t.dataset.edit === "imoveis" && !podeEditarImovel(d)) return toast("Você só pode alterar os imóveis que você cadastrou."); closeModal(); return openForm(t.dataset.edit, d); }
   if (t.dataset.open) { const col = t.dataset.open; closeModal(); return col === "imoveis" ? showDetail(col, t.dataset.id, !!t.dataset.pub) : (S.canWrite ? openForm(col, byId(col, t.dataset.id)) : null); }
   if (t.dataset.vfin !== undefined) { S.v.fin = t.dataset.vfin; return render(); }
   const a = t.dataset.act;
@@ -3036,6 +3116,7 @@ document.addEventListener("click", e => {
   if (a === "pmenu") { $("#pside")?.classList.toggle("open"); $(".portal")?.classList.toggle("menu-open"); return; }
   if (a === "seed") { t.disabled = true; seed().catch(()=>toast("Não foi possível carregar os exemplos")); }
   if (a === "unseed") { t.disabled = true; unseed(); }
+  if (a === "senha") return openSenha();
   if (a === "cfg") openCfg();
 });
 document.addEventListener("input", e => {
@@ -3084,6 +3165,7 @@ render();
     if (!S.internal && col !== "imoveis") { pending.delete(col); return; }
     db.collection(col).onSnapshot(snap => {
       S.data[col] = snap.docs.map(d => ({id:d.id, ...d.data()}));
+      if (col === "imoveis") { S.imAll = S.data.imoveis; filtraImoveis(); if (S.sess && !ehCorretor() && db.syncNum) db.syncNum(maxCode()); }
       pending.delete(col); if (!pending.size) S.ready = true; schedule();
     }, () => { pending.delete(col); if (!pending.size) S.ready = true; schedule(); });
   });
